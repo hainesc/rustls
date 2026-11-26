@@ -15,13 +15,26 @@ impl NonceSequence for OneNonceSequence {
     }
 }
 
+/// Derive the 32-byte REALITY `auth_key` from the X25519 shared secret and ClientHello random.
+pub fn derive_reality_auth_key(
+    shared_secret: &[u8; 32],
+    random: &[u8; 32],
+) -> Result<[u8; 32], Unspecified> {
+    let mut auth_key = [0u8; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
+        .extract(shared_secret)
+        .expand(&[b"REALITY"], hkdf::HKDF_SHA256)?
+        .fill(&mut auth_key)?;
+    Ok(auth_key)
+}
+
 /// Compute the REALITY 32-byte Session ID for a ClientHello.
 ///
 /// # Protocol Specification:
 /// 1. `auth_key = HKDF-SHA256(salt = random[0..20], ikm = ecdh_secret, info = "REALITY", len = 32)`
 /// 2. `plaintext = [version (4B), timestamp (4B BE), short_id (8B)]` (16 bytes)
 /// 3. `nonce = random[20..32]` (12 bytes)
-/// 4. `session_id = ChaCha20Poly1305_Seal(auth_key, nonce, plaintext, aad)` (32 bytes = 16B ciphertext + 16B tag)
+/// 4. `session_id = AES-256-GCM_Seal(auth_key, nonce, plaintext, aad)` (32 bytes = 16B ciphertext + 16B tag)
 pub fn compute_reality_session_id(
     shared_secret: &[u8; 32],
     random: &[u8; 32],
@@ -31,11 +44,7 @@ pub fn compute_reality_session_id(
     aad: &[u8],
 ) -> Result<[u8; 32], Unspecified> {
     // 1. Derive auth_key
-    let mut auth_key = [0u8; 32];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
-        .extract(shared_secret)
-        .expand(&[b"REALITY"], hkdf::HKDF_SHA256)?
-        .fill(&mut auth_key)?;
+    let auth_key = derive_reality_auth_key(shared_secret, random)?;
 
     // 2. Build 16-byte plaintext
     let mut plaintext = [0u8; 16];
@@ -67,11 +76,7 @@ pub fn verify_reality_session_id(
     session_id: &[u8; 32],
     aad: &[u8],
 ) -> Result<[u8; 16], Unspecified> {
-    let mut auth_key = [0u8; 32];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
-        .extract(shared_secret)
-        .expand(&[b"REALITY"], hkdf::HKDF_SHA256)?
-        .fill(&mut auth_key)?;
+    let auth_key = derive_reality_auth_key(shared_secret, random)?;
 
     let nonce_bytes: [u8; 12] = random[20..32].try_into().map_err(|_| Unspecified)?;
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
@@ -245,6 +250,107 @@ pub fn parse_client_hello<'a>(data: &'a [u8]) -> Option<ParsedClientHello<'a>> {
     })
 }
 
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, body_start) = if len_byte < 0x80 {
+        (len_byte as usize, 2usize)
+    } else {
+        if len_byte == 0x80 || len_byte > 0x84 {
+            return None;
+        }
+        let num_octets = (len_byte & 0x7f) as usize;
+        if input.len() < 2 + num_octets {
+            return None;
+        }
+        if num_octets > 1 && input[2] == 0 {
+            return None;
+        }
+        let mut val = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            val = (val << 8) | (b as usize);
+        }
+        if num_octets == 1 && val < 0x80 {
+            return None;
+        }
+        (val, 2 + num_octets)
+    };
+    let body_end = body_start.checked_add(len)?;
+    if body_end > input.len() {
+        return None;
+    }
+    Some((tag, &input[body_start..body_end], &input[body_end..]))
+}
+
+/// Verify a REALITY server leaf certificate (`cert_der`) using `auth_key`.
+///
+/// The server embeds its ephemeral Ed25519 public key in SubjectPublicKeyInfo
+/// and sets `signatureValue` to `HMAC-SHA512(auth_key, ed25519_public_key)`.
+pub fn verify_reality_certificate(auth_key: &[u8; 32], cert_der: &[u8]) -> Result<(), Unspecified> {
+    let (cert_tag, cert_seq, trailing) = read_der_tlv(cert_der).ok_or(Unspecified)?;
+    if cert_tag != 0x30 || !trailing.is_empty() {
+        return Err(Unspecified);
+    }
+
+    let (tbs_tag, tbs, rem) = read_der_tlv(cert_seq).ok_or(Unspecified)?;
+    if tbs_tag != 0x30 {
+        return Err(Unspecified);
+    }
+    let (sig_alg_tag, _, rem) = read_der_tlv(rem).ok_or(Unspecified)?;
+    if sig_alg_tag != 0x30 {
+        return Err(Unspecified);
+    }
+    let (sig_val_tag, sig_val, rem) = read_der_tlv(rem).ok_or(Unspecified)?;
+    if sig_val_tag != 0x03 || !rem.is_empty() || sig_val.len() != 65 || sig_val[0] != 0x00 {
+        return Err(Unspecified);
+    }
+    let sig_hmac = &sig_val[1..65];
+
+    // Parse TBSCertificate: [0] version (optional), serialNumber, signature, issuer, validity, subject, SPKI
+    let (first_tag, _, mut tbs_rem) = read_der_tlv(tbs).ok_or(Unspecified)?;
+    let (serial_tag, _, next_rem) = if first_tag == 0xa0 {
+        read_der_tlv(tbs_rem).ok_or(Unspecified)?
+    } else {
+        (first_tag, &[][..], tbs_rem)
+    };
+    tbs_rem = next_rem;
+    if serial_tag != 0x02 {
+        return Err(Unspecified);
+    }
+
+    for expected_tag in [0x30u8, 0x30, 0x30, 0x30] {
+        let (tag, _, rest) = read_der_tlv(tbs_rem).ok_or(Unspecified)?;
+        if tag != expected_tag {
+            return Err(Unspecified);
+        }
+        tbs_rem = rest;
+    }
+
+    let (spki_tag, spki, _) = read_der_tlv(tbs_rem).ok_or(Unspecified)?;
+    if spki_tag != 0x30 {
+        return Err(Unspecified);
+    }
+
+    let (alg_tag, alg_seq, spki_rem) = read_der_tlv(spki).ok_or(Unspecified)?;
+    if alg_tag != 0x30 {
+        return Err(Unspecified);
+    }
+    let (oid_tag, oid_bytes, alg_rem) = read_der_tlv(alg_seq).ok_or(Unspecified)?;
+    // Ed25519 OID: 1.3.101.112 -> 0x2b 0x65 0x70
+    if oid_tag != 0x06 || oid_bytes != [0x2b, 0x65, 0x70] || !alg_rem.is_empty() {
+        return Err(Unspecified);
+    }
+
+    let (spk_tag, spk_bits, spki_rem) = read_der_tlv(spki_rem).ok_or(Unspecified)?;
+    if spk_tag != 0x03 || !spki_rem.is_empty() || spk_bits.len() != 33 || spk_bits[0] != 0x00 {
+        return Err(Unspecified);
+    }
+    let ed25519_pubkey = &spk_bits[1..33];
+
+    let hmac_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA512, auth_key);
+    aws_lc_rs::hmac::verify(&hmac_key, ed25519_pubkey, sig_hmac)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +411,60 @@ mod tests {
         let sec_b = compute_x25519_shared_secret(&priv_b, pub_a.as_ref().try_into().unwrap()).unwrap();
 
         assert_eq!(sec_a, sec_b);
+    }
+
+    fn build_test_reality_cert(auth_key: &[u8; 32], ed25519_pubkey: &[u8; 32]) -> Vec<u8> {
+        const PREFIX: [u8; 72] = [
+            0x30, 0x81, 0xaf, 0x30, 0x63, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x00, 0x30, 0x05,
+            0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x00, 0x30, 0x22, 0x18, 0x0f, 0x30, 0x30, 0x30, 0x31,
+            0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x30, 0x30,
+            0x30, 0x31, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x00,
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        const MID: [u8; 10] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x41, 0x00];
+
+        let hmac_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA512, auth_key);
+        let tag = aws_lc_rs::hmac::sign(&hmac_key, ed25519_pubkey);
+
+        let mut cert = Vec::with_capacity(3500);
+        cert.extend_from_slice(&[0x30, 0x82, 0x0d, 0xa8]);
+        cert.extend_from_slice(&[0x30, 0x82, 0x0d, 0x5a]);
+        cert.extend_from_slice(&PREFIX[5..]);
+        cert.extend_from_slice(ed25519_pubkey);
+        cert.extend_from_slice(&[0xa3, 0x82, 0x0c, 0xf3]);
+        cert.extend_from_slice(&[0x30, 0x82, 0x0c, 0xef]);
+        cert.extend_from_slice(&[0x30, 0x82, 0x0c, 0xeb]);
+        cert.extend_from_slice(&[0x06, 0x01, 0x00, 0x04, 0x82, 0x0c, 0xe4]);
+        cert.resize(cert.len() + 3300, 0);
+        cert.extend_from_slice(&MID);
+        cert.extend_from_slice(tag.as_ref());
+        cert
+    }
+
+    #[test]
+    fn test_verify_reality_certificate_valid_and_rejects_invalid() {
+        let auth_key = [0x99u8; 32];
+        let pubkey = [0x44u8; 32];
+        let cert = build_test_reality_cert(&auth_key, &pubkey);
+
+        assert!(verify_reality_certificate(&auth_key, &cert).is_ok());
+
+        // Wrong auth_key must fail
+        let wrong_key = [0x11u8; 32];
+        assert!(verify_reality_certificate(&wrong_key, &cert).is_err());
+
+        // Tampered HMAC tag must fail
+        let mut tampered_sig = cert.clone();
+        let last = tampered_sig.len() - 1;
+        tampered_sig[last] ^= 0xff;
+        assert!(verify_reality_certificate(&auth_key, &tampered_sig).is_err());
+
+        // Tampered pubkey must fail
+        let mut tampered_pk = cert.clone();
+        tampered_pk[75] ^= 0x01;
+        assert!(verify_reality_certificate(&auth_key, &tampered_pk).is_err());
+
+        // Malformed / truncated DER must fail
+        assert!(verify_reality_certificate(&auth_key, &cert[..100]).is_err());
     }
 }

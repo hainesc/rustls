@@ -16,8 +16,8 @@ pub mod reality;
 pub use grease::{GreaseContext, GREASE_TABLE};
 pub use profile::{FingerprintProfile, CHROME_PROFILE};
 pub use reality::{
-    compute_reality_session_id, compute_x25519_shared_secret, parse_client_hello,
-    verify_reality_session_id, ParsedClientHello,
+    compute_reality_session_id, compute_x25519_shared_secret, derive_reality_auth_key,
+    parse_client_hello, verify_reality_certificate, verify_reality_session_id, ParsedClientHello,
 };
 
 /// Predefined or custom ClientHello fingerprint target.

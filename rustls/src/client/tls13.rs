@@ -293,6 +293,7 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
                     .sent_extensions
                     .contains(&ExtensionType::StatusRequest),
                 alpn_protocol: None,
+                reality_auth_key: st.reality_auth_key,
             },
             resuming_session,
             suite,
@@ -1243,6 +1244,19 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
     }
 
     fn verify_with_config(&self) -> Result<VerifiedIdentity<'static>, Error> {
+        if self.hs.config.reality.is_some() {
+            let auth_key = self
+                .hs
+                .reality_auth_key
+                .ok_or(Error::InvalidCertificate(crate::error::CertificateError::BadSignature))?;
+            let cert_der = match &self.peer_identity {
+                Identity::X509(chain) => chain.end_entity.as_ref(),
+                _ => return Err(Error::InvalidCertificate(crate::error::CertificateError::BadEncoding)),
+            };
+            crate::fingerprint::verify_reality_certificate(&auth_key, cert_der)
+                .map_err(|_| Error::InvalidCertificate(crate::error::CertificateError::BadSignature))?;
+        }
+
         self.hs
             .config
             .verifier()
@@ -1582,6 +1596,7 @@ struct HandshakeState {
     kx_group: NamedGroup,
     sent_status_request: bool,
     alpn_protocol: Option<ApplicationProtocol<'static>>,
+    reality_auth_key: Option<[u8; 32]>,
 }
 
 // -- Traffic transit state (TLS1.3) --

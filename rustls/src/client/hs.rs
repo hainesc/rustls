@@ -120,6 +120,7 @@ pub(crate) struct ExpectServerHello {
     pub(super) ech_state: Option<EchState>,
     pub(super) ech_status: EchStatus,
     pub(super) done_retry: bool,
+    pub(super) reality_auth_key: Option<[u8; 32]>,
 }
 
 impl ExpectServerHello {
@@ -150,6 +151,9 @@ impl ExpectServerHello {
 
         // Extract ALPN protocol
         if T::VERSION != ProtocolVersion::TLSv1_3 {
+            if self.input.config.reality.is_some() {
+                return Err(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig.into());
+            }
             process_alpn_protocol(
                 output,
                 &self.input.hello.alpn_protocols,
@@ -913,6 +917,7 @@ fn emit_client_hello_for_retry(
 
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
 
+    let mut reality_auth_key = None;
     if let (Some(reality), Some(key_share)) = (&config.reality, &key_share) {
         let shared_secret = key_share
             .share
@@ -943,6 +948,14 @@ fn emit_client_hello_for_retry(
                 "malformed ClientHello for REALITY",
             )));
         }
+
+        let auth_key = crate::fingerprint::derive_reality_auth_key(&secret_bytes, &input.random.0)
+            .map_err(|_| {
+                Error::General(alloc::string::String::from(
+                    "failed to derive REALITY auth key",
+                ))
+            })?;
+        reality_auth_key = Some(auth_key);
 
         let reality_session_id = crate::fingerprint::compute_reality_session_id(
             &secret_bytes,
@@ -1057,6 +1070,7 @@ fn emit_client_hello_for_retry(
         ech_state,
         ech_status,
         done_retry: false,
+        reality_auth_key,
     });
 
     Ok(if supported_versions.tls13 && retryreq.is_none() {
