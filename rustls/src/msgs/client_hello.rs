@@ -321,7 +321,9 @@ impl ClientExtensions<'_> {
         exts.extend(&self.contiguous_extensions);
 
         if let Some(profile) = self.fingerprint.as_ref().and_then(|f| f.profile()) {
-            profile.sort_extensions(&mut exts, |ext| u16::from(*ext));
+            if !profile.randomize_extensions {
+                profile.sort_extensions(&mut exts, |ext| u16::from(*ext));
+            }
         }
 
         if self
@@ -382,8 +384,82 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
             return;
         }
 
+        let profile_opt = self.fingerprint.as_ref().and_then(|f| f.profile());
+
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
-        for item in order {
+        let Some(profile) = profile_opt else {
+            for item in order {
+                self.encode_one(item, body.buf);
+            }
+            return;
+        };
+
+        let grease = crate::fingerprint::GreaseContext::new(self.order_seed);
+        // 1. Leading GREASE extension (empty)
+        grease.extension_1.encode(body.buf);
+        0u16.encode(body.buf);
+
+        // Split off trailing ECH / PSK extensions so trailing GREASE comes right before them
+        let split_idx = order
+            .iter()
+            .position(|ext| {
+                matches!(
+                    *ext,
+                    ExtensionType::EncryptedClientHelloOuterExtensions
+                        | ExtensionType::EncryptedClientHello
+                        | ExtensionType::PreSharedKey
+                )
+            })
+            .unwrap_or(order.len());
+        let (middle, trailing) = order.split_at(split_idx);
+
+        // Chrome permutes signed_certificate_timestamp (0x0012); Safari emits it right after SignatureAlgorithms (0x000d)
+        let sct_pos = if profile.randomize_extensions {
+            Some((self.order_seed as usize) % (middle.len() + 1))
+        } else {
+            None
+        };
+        let mut sct_emitted = false;
+        for (idx, &item) in middle.iter().enumerate() {
+            if sct_pos == Some(idx) {
+                0x0012u16.encode(body.buf);
+                0u16.encode(body.buf);
+                sct_emitted = true;
+            }
+            if item == ExtensionType::SupportedVersions {
+                if let Some(sv) = &self.supported_versions {
+                    ExtensionType::SupportedVersions.encode(body.buf);
+                    let list_len = (1 + sv.tls13 as usize + sv.tls12 as usize) * 2;
+                    ((1 + list_len) as u16).encode(body.buf);
+                    (list_len as u8).encode(body.buf);
+                    grease.supported_version.encode(body.buf);
+                    if sv.tls13 {
+                        ProtocolVersion::TLSv1_3.encode(body.buf);
+                    }
+                    if sv.tls12 {
+                        ProtocolVersion::TLSv1_2.encode(body.buf);
+                    }
+                }
+            } else {
+                self.encode_one(item, body.buf);
+            }
+            if !profile.randomize_extensions && item == ExtensionType::SignatureAlgorithms {
+                0x0012u16.encode(body.buf);
+                0u16.encode(body.buf);
+                sct_emitted = true;
+            }
+        }
+        if !sct_emitted {
+            0x0012u16.encode(body.buf);
+            0u16.encode(body.buf);
+        }
+
+        // 2. Trailing GREASE extension (1-byte 0x00 payload, distinct from extension_1)
+        grease.extension_2.encode(body.buf);
+        1u16.encode(body.buf);
+        body.buf.push(0x00);
+
+        for &item in trailing {
             self.encode_one(item, body.buf);
         }
     }

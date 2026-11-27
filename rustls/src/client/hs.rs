@@ -813,31 +813,76 @@ fn emit_client_hello_for_retry(
     exts.order_seed = input.hello.extension_order_seed;
     exts.fingerprint = config.fingerprint;
 
-    let mut cipher_suites: Vec<_> = config
-        .provider()
-        .iter_cipher_suites()
-        .filter_map(|cs| match cs.usable_for_protocol(input.protocol) {
-            true => Some(cs.suite()),
-            false => None,
-        })
-        .collect();
-
-    if let Some(profile) = config
+    let cipher_suites: Vec<_> = if let Some(profile) = config
         .fingerprint
         .as_ref()
         .and_then(|f| f.profile())
     {
-        if profile.use_grease {
-            let grease_cs =
-                crate::fingerprint::grease::select_grease(input.hello.extension_order_seed);
-            cipher_suites.insert(0, CipherSuite(grease_cs));
-        }
-    }
+        let grease = crate::fingerprint::GreaseContext::new(input.hello.extension_order_seed);
 
-    if supported_versions.tls12 {
-        // We don't do renegotiation at all, in fact.
-        cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
-    }
+        exts.named_groups = Some(
+            profile
+                .supported_groups
+                .iter()
+                .map(|&g| {
+                    if g == crate::fingerprint::grease::GREASE_PLACEHOLDER {
+                        crate::client::NamedGroup(grease.supported_group)
+                    } else {
+                        crate::client::NamedGroup(g)
+                    }
+                })
+                .collect(),
+        );
+        if let Some(ref mut shares) = exts.key_shares {
+            shares.insert(
+                0,
+                KeyShareEntry::new(crate::client::NamedGroup(grease.supported_group), &[0x00]),
+            );
+        }
+        exts.signature_schemes = Some(
+            profile
+                .signature_algorithms
+                .iter()
+                .copied()
+                .map(crate::SignatureScheme)
+                .collect(),
+        );
+        exts.renegotiation_info = Some(crate::client::SizedPayload::from(Vec::new()));
+        if profile.send_session_ticket {
+            if exts.session_ticket.is_none() {
+                exts.session_ticket = Some(ClientSessionTicket::Request);
+            }
+        } else {
+            exts.session_ticket = None;
+        }
+        exts.certificate_status_request = Some(CertificateStatusRequest::build_ocsp());
+
+        profile
+            .cipher_suites
+            .iter()
+            .map(|&cs| {
+                if cs == crate::fingerprint::grease::GREASE_PLACEHOLDER {
+                    CipherSuite(grease.cipher_suite)
+                } else {
+                    CipherSuite(cs)
+                }
+            })
+            .collect()
+    } else {
+        let mut suites: Vec<_> = config
+            .provider()
+            .iter_cipher_suites()
+            .filter_map(|cs| match cs.usable_for_protocol(input.protocol) {
+                true => Some(cs.suite()),
+                false => None,
+            })
+            .collect();
+        if supported_versions.tls12 {
+            // We don't do renegotiation at all, in fact.
+            suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+        }
+        suites
+    };
 
     let mut session_id = input.session_id;
     if config.reality.is_some() {

@@ -14,7 +14,7 @@ pub mod profile;
 pub mod reality;
 
 pub use grease::{GreaseContext, GREASE_TABLE};
-pub use profile::{FingerprintProfile, CHROME_PROFILE};
+pub use profile::{FingerprintProfile, CHROME_PROFILE, SAFARI_PROFILE};
 pub use reality::{
     compute_reality_session_id, compute_x25519_shared_secret, derive_reality_auth_key,
     parse_client_hello, verify_reality_certificate, verify_reality_session_id, ParsedClientHello,
@@ -31,6 +31,9 @@ pub enum ClientFingerprint {
     /// Fixed profile pinned to Google Chrome 120+.
     Chrome120,
 
+    /// Apple Safari / Network.framework profile (macOS / iOS).
+    Safari,
+
     /// Randomized extension ordering with GREASE values (good general anti-fingerprint).
     Randomized,
 
@@ -43,6 +46,7 @@ impl ClientFingerprint {
     pub fn profile(&self) -> Option<&'static FingerprintProfile> {
         match self {
             Self::Chrome | Self::Chrome120 => Some(&CHROME_PROFILE),
+            Self::Safari => Some(&SAFARI_PROFILE),
             Self::Randomized | Self::None => None,
         }
     }
@@ -55,7 +59,7 @@ impl ClientFingerprint {
     /// Whether this fingerprint enables GREASE generation.
     pub fn uses_grease(&self) -> bool {
         match self {
-            Self::Chrome | Self::Chrome120 | Self::Randomized => true,
+            Self::Chrome | Self::Chrome120 | Self::Safari | Self::Randomized => true,
             Self::None => false,
         }
     }

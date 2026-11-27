@@ -1244,7 +1244,7 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
     }
 
     fn verify_with_config(&self) -> Result<VerifiedIdentity<'static>, Error> {
-        if self.hs.config.reality.is_some() {
+        if let Some(ref reality) = self.hs.config.reality {
             let auth_key = self
                 .hs
                 .reality_auth_key
@@ -1253,8 +1253,18 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
                 Identity::X509(chain) => chain.end_entity.as_ref(),
                 _ => return Err(Error::InvalidCertificate(crate::error::CertificateError::BadEncoding)),
             };
-            crate::fingerprint::verify_reality_certificate(&auth_key, cert_der)
-                .map_err(|_| Error::InvalidCertificate(crate::error::CertificateError::BadSignature))?;
+            if crate::fingerprint::verify_reality_certificate(&auth_key, cert_der).is_ok() {
+                if let Some(ref flag) = reality.verified_flag {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                return Ok(VerifiedIdentity::assertion(
+                    self.presented_identity()?.identity.clone(),
+                ));
+            } else if !reality.allow_webpki_fallback {
+                return Err(Error::InvalidCertificate(
+                    crate::error::CertificateError::BadSignature,
+                ));
+            }
         }
 
         self.hs

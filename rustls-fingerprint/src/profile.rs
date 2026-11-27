@@ -42,22 +42,28 @@ pub mod cipher_suite {
     pub const TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: u16 = 0xc030;
     pub const TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: u16 = 0xcca9;
     pub const TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: u16 = 0xcca8;
+    pub const TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA: u16 = 0xc00a;
+    pub const TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA: u16 = 0xc009;
     pub const TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA: u16 = 0xc013;
     pub const TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA: u16 = 0xc014;
+    pub const TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA: u16 = 0xc008;
+    pub const TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA: u16 = 0xc012;
 
     // TLS 1.2 RSA
     pub const TLS_RSA_WITH_AES_128_GCM_SHA256: u16 = 0x009c;
     pub const TLS_RSA_WITH_AES_256_GCM_SHA384: u16 = 0x009d;
     pub const TLS_RSA_WITH_AES_128_CBC_SHA: u16 = 0x002f;
     pub const TLS_RSA_WITH_AES_256_CBC_SHA: u16 = 0x0035;
+    pub const TLS_RSA_WITH_3DES_EDE_CBC_SHA: u16 = 0x000a;
 }
 
 /// Known NamedGroup (Curve) constants.
 pub mod named_group {
     pub const SECP256R1: u16 = 0x0017;
     pub const SECP384R1: u16 = 0x0018;
+    pub const SECP521R1: u16 = 0x0019;
     pub const X25519: u16 = 0x001d;
-    pub const X25519_MLKEM768: u16 = 0x11ec; // Chrome post-quantum hybrid group
+    pub const X25519_MLKEM768: u16 = 0x11ec; // Chrome/Safari post-quantum hybrid group
 }
 
 /// A structured profile representing a client fingerprint.
@@ -80,6 +86,12 @@ pub struct FingerprintProfile {
 
     /// Whether this fingerprint requires GREASE values to be injected.
     pub use_grease: bool,
+
+    /// Whether middle extensions should be randomly permuted per connection (Chrome 110+ = true, Safari = false).
+    pub randomize_extensions: bool,
+
+    /// Whether to emit an empty `session_ticket (0x0023)` extension on initial handshakes (Chrome = true, Safari = false).
+    pub send_session_ticket: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +171,87 @@ pub static CHROME_PROFILE: FingerprintProfile = FingerprintProfile {
     signature_algorithms: CHROME_SIGNATURE_ALGORITHMS,
     default_alpn: CHROME_ALPN,
     use_grease: true,
+    randomize_extensions: true,
+    send_session_ticket: true,
+};
+
+// ---------------------------------------------------------------------------
+// Safari Profiles (macOS / iOS Apple Network.framework)
+// ---------------------------------------------------------------------------
+
+pub static SAFARI_EXTENSION_ORDER: &[u16] = &[
+    GREASE_PLACEHOLDER,
+    ext_type::SERVER_NAME,
+    ext_type::EXTENDED_MASTER_SECRET,
+    ext_type::RENEGOTIATION_INFO,
+    ext_type::SUPPORTED_GROUPS,
+    ext_type::EC_POINT_FORMATS,
+    ext_type::ALPN,
+    ext_type::STATUS_REQUEST,
+    ext_type::SIGNATURE_ALGORITHMS,
+    ext_type::SCT,
+    ext_type::KEY_SHARE,
+    ext_type::PSK_KEY_EXCHANGE_MODES,
+    ext_type::SUPPORTED_VERSIONS,
+    ext_type::COMPRESS_CERTIFICATE,
+];
+
+pub static SAFARI_CIPHER_SUITES: &[u16] = &[
+    GREASE_PLACEHOLDER,
+    cipher_suite::TLS_AES_256_GCM_SHA384,
+    cipher_suite::TLS_CHACHA20_POLY1305_SHA256,
+    cipher_suite::TLS_AES_128_GCM_SHA256,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+    cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+    cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+    cipher_suite::TLS_RSA_WITH_AES_256_GCM_SHA384,
+    cipher_suite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+    cipher_suite::TLS_RSA_WITH_AES_256_CBC_SHA,
+    cipher_suite::TLS_RSA_WITH_AES_128_CBC_SHA,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA,
+    cipher_suite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+    cipher_suite::TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+];
+
+pub static SAFARI_SUPPORTED_GROUPS: &[u16] = &[
+    GREASE_PLACEHOLDER,
+    named_group::X25519_MLKEM768,
+    named_group::X25519,
+    named_group::SECP256R1,
+    named_group::SECP384R1,
+    named_group::SECP521R1,
+];
+
+pub static SAFARI_SIGNATURE_ALGORITHMS: &[u16] = &[
+    0x0403, // ecdsa_secp256r1_sha256
+    0x0804, // rsa_pss_rsae_sha256
+    0x0401, // rsa_pkcs1_sha256
+    0x0503, // ecdsa_secp384r1_sha384
+    0x0805, // rsa_pss_rsae_sha384
+    0x0805, // rsa_pss_rsae_sha384 (duplicate present in Apple Network.framework)
+    0x0501, // rsa_pkcs1_sha384
+    0x0806, // rsa_pss_rsae_sha512
+    0x0601, // rsa_pkcs1_sha512
+    0x0201, // rsa_pkcs1_sha1
+];
+
+/// The Safari (macOS / iOS) ClientHello profile.
+pub static SAFARI_PROFILE: FingerprintProfile = FingerprintProfile {
+    extension_order: SAFARI_EXTENSION_ORDER,
+    cipher_suites: SAFARI_CIPHER_SUITES,
+    supported_groups: SAFARI_SUPPORTED_GROUPS,
+    signature_algorithms: SAFARI_SIGNATURE_ALGORITHMS,
+    default_alpn: CHROME_ALPN,
+    use_grease: true,
+    randomize_extensions: false,
+    send_session_ticket: false,
 };
 
 // ---------------------------------------------------------------------------

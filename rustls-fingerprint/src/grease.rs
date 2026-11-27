@@ -34,18 +34,25 @@ pub fn select_grease(seed: u16) -> u16 {
 pub struct GreaseContext {
     pub cipher_suite: u16,
     pub extension: u16,
+    pub extension_1: u16,
+    pub extension_2: u16,
     pub supported_group: u16,
+    pub supported_version: u16,
     pub alpn: u16,
 }
 
 impl GreaseContext {
     /// Generate a context with varied GREASE values derived from a seed.
     pub fn new(seed: u16) -> Self {
+        let extension_1 = select_grease(seed.wrapping_add(3));
         Self {
             cipher_suite: select_grease(seed),
-            extension: select_grease(seed.wrapping_add(3)),
+            extension: extension_1,
+            extension_1,
+            extension_2: select_grease(seed.wrapping_add(5)),
             supported_group: select_grease(seed.wrapping_add(7)),
-            alpn: select_grease(seed.wrapping_add(11)),
+            supported_version: select_grease(seed.wrapping_add(11)),
+            alpn: select_grease(seed.wrapping_add(13)),
         }
     }
 }
