@@ -228,11 +228,13 @@ pub fn parse_client_hello<'a>(data: &'a [u8]) -> Option<ParsedClientHello<'a>> {
                             client_public_key = Some(key);
                             break;
                         } else if (group == 0x11ec || group == 0x6399) && key_len == 1184 + 32 {
-                            // X25519MLKEM768 (0x11ec) / X25519Kyber768Draft00 (0x6399): trailing 32 bytes is X25519 public key
-                            let mut key = [0u8; 32];
-                            key.copy_from_slice(&ext_data[s_pos + 1184..s_pos + 1216]);
-                            client_public_key = Some(key);
-                            break;
+                            // X25519MLKEM768 (0x11ec) / X25519Kyber768Draft00 (0x6399): trailing 32 bytes is X25519 public key.
+                            // Record as fallback only — do not break so a subsequent standalone 0x001d entry takes precedence.
+                            if client_public_key.is_none() {
+                                let mut key = [0u8; 32];
+                                key.copy_from_slice(&ext_data[s_pos + 1184..s_pos + 1216]);
+                                client_public_key = Some(key);
+                            }
                         }
                         s_pos += key_len;
                     }
@@ -466,5 +468,71 @@ mod tests {
 
         // Malformed / truncated DER must fail
         assert!(verify_reality_certificate(&auth_key, &cert[..100]).is_err());
+    }
+
+    fn build_client_hello_with_key_shares(shares: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut shares_bytes = Vec::new();
+        for (group, key) in shares {
+            shares_bytes.extend_from_slice(&group.to_be_bytes());
+            shares_bytes.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            shares_bytes.extend_from_slice(key);
+        }
+
+        let mut key_share_ext = Vec::new();
+        key_share_ext.extend_from_slice(&(shares_bytes.len() as u16).to_be_bytes());
+        key_share_ext.extend_from_slice(&shares_bytes);
+
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&(key_share_ext.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&key_share_ext);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // client_version
+        body.extend_from_slice(&[0x11u8; 32]); // random
+        body.push(32); // session_id_len
+        body.extend_from_slice(&[0x22u8; 32]); // session_id
+        body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+        body.extend_from_slice(&0x1301u16.to_be_bytes()); // TLS_AES_128_GCM_SHA256
+        body.push(1); // compression_methods len
+        body.push(0); // null compression
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let hs_len = body.len();
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&((hs_len + 4) as u16).to_be_bytes());
+        record.push(0x01);
+        record.extend_from_slice(&[
+            ((hs_len >> 16) & 0xff) as u8,
+            ((hs_len >> 8) & 0xff) as u8,
+            (hs_len & 0xff) as u8,
+        ]);
+        record.extend_from_slice(&body);
+        record
+    }
+
+    #[test]
+    fn test_parse_client_hello_key_share_prefers_x25519_over_mlkem() {
+        let mut mlkem_payload = vec![0x01u8; 1184];
+        let key_a = [0xAAu8; 32];
+        mlkem_payload.extend_from_slice(&key_a);
+        let key_b = [0xBBu8; 32];
+
+        // Chrome / uTLS order: [0x7a7a GREASE (1B), 0x11ec X25519MLKEM768 (1216B), 0x001d X25519 (32B)]
+        let ch_both = build_client_hello_with_key_shares(&[
+            (0x7a7a, vec![0x00]),
+            (0x11ec, mlkem_payload.clone()),
+            (0x001d, key_b.to_vec()),
+        ]);
+        let parsed = parse_client_hello(&ch_both).expect("ClientHello should parse");
+        assert_eq!(parsed.client_public_key, Some(key_b));
+
+        // Hybrid-only key_share should still fall back to trailing 32 bytes of 0x11ec
+        let ch_mlkem_only = build_client_hello_with_key_shares(&[(0x11ec, mlkem_payload)]);
+        let parsed_fallback = parse_client_hello(&ch_mlkem_only).expect("ClientHello should parse");
+        assert_eq!(parsed_fallback.client_public_key, Some(key_a));
     }
 }
